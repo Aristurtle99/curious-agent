@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 
 def run_random_agent(env_name, number_of_episodes):
     env = gym.make(env_name)
+    env.action_space.seed(0)
     returns = []
     episode_lengths = []
 
