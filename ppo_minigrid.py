@@ -26,7 +26,7 @@ from torch.utils.tensorboard import SummaryWriter
 # ============================================================================
 @dataclass
 class Args:
-    env_id: str  = "MiniGrid-MultiRoom-N4-S5-v0"
+    env_id: str  = "MiniGrid-MultiRoom-N4-S5-v1"
     seed: int = 1
     total_timesteps : int = 300_000
     num_envs: int = 16

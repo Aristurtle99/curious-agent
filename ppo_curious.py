@@ -9,7 +9,8 @@
 # Every place the JEPA is inserted is tagged [JEPA] below:
 #   Part 1   import JEPA
 #   Part 2   jepa_checkpoint path
-#   Part 8   load the trained JEPA, freeze it (eval mode)
+#   Part 8   load the trained JEPA (frozen: not in the optimiser,
+#            surprise() runs under torch.no_grad())
 #   Part 9   run name starts with "curious_watch__" to tell runs apart
 #   Part 11  four extra tables: surprises, naive_surprises,
 #            view_changed, episode_ended
@@ -49,7 +50,7 @@ from models.jepa import JEPA
 # ============================================================================
 @dataclass
 class Args:
-    env_id: str  = "MiniGrid-MultiRoom-N4-S5-v0"
+    env_id: str  = "MiniGrid-MultiRoom-N4-S5-v1"
     seed: int = 1
     total_timesteps : int = 300_000
     num_envs: int = 16
@@ -166,9 +167,10 @@ if __name__ == "__main__":
     # batch_size = transitions collected per iteration (num_envs * num_steps),
     # cut into minibatches in Part 18. num_iters = how many collect-then-learn
     # cycles fit in total_timesteps. Seeds make runs reproducible.
-    # [JEPA] Loads the trained JEPA from its checkpoint and switches it to
-    # eval mode. It is frozen: only used to measure surprise, never trained
-    # here, and not part of the optimiser in Part 10.
+    # [JEPA] Loads the trained JEPA from its checkpoint and calls eval().
+    # It is frozen because its weights are not in the optimiser (Part 10
+    # only gets agent.parameters()) and surprise() runs under
+    # torch.no_grad(), so no gradients are ever computed for it.
     # ========================================================================
     args = Args()
     batch_size = args.num_envs * args.num_steps
