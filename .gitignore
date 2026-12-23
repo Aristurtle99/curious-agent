@@ -3,3 +3,7 @@ __pycache__/
 data/
 *.npz
 checkpoints/
+ROADMAP.md
+.DS_Store
+logs/
+videos/
