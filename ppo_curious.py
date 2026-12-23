@@ -1,26 +1,35 @@
 # ============================================================================
-# ppo_curious.py — PPO + JEPA SURPRISE AS A CURIOSITY REWARD
+# ppo_curious.py — PPO + ONLINE JEPA SURPRISE AS A CURIOSITY REWARD
 #
-# This is ppo_minigrid.py (plain PPO) with the frozen Phase 1 JEPA bolted on.
+# This is ppo_minigrid.py (plain PPO) with the Phase 1 JEPA bolted on.
 # The JEPA measures how surprised it is by each move, and that surprise is
-# now PAID to the agent: total reward = goal reward + beta * surprise
-# (Part 15b). PPO learns from the total. With beta = 0 this is plain PPO.
+# PAID to the agent: total reward = goal reward + beta * steady surprise,
+# where steady surprise = surprise / typical surprise (Part 15b). PPO learns
+# from the total. With beta = 0 this is plain PPO.
+# The JEPA is no longer frozen: it keeps training on the agent's own moves
+# every iteration (Part 19b), so moves it has seen a lot (like spinning)
+# should get less surprising and pay less over time.
 # Success rate (Part 15) still counts only the real goal reward.
 #
 # Every place the JEPA is inserted is tagged [JEPA] below:
 #   Part 1   import JEPA
-#   Part 2   jepa_checkpoint path, beta (weight of the surprise reward)
-#   Part 8   load the trained JEPA (frozen: not in the optimiser,
-#            surprise() runs under torch.no_grad())
-#   Part 9   run name starts with "curious_beta<beta>__" to tell runs apart
-#   Part 11  four extra tables: surprises, naive_surprises,
-#            view_changed, episode_ended
+#   Part 2   jepa_checkpoint path, beta (weight of the surprise reward),
+#            jepa_learning_rate, jepa_minibatches
+#   Part 8   load the Phase 1 JEPA as the starting point
+#   Part 9   run name starts with "curious_online_beta<beta>__"
+#   Part 10  a separate Adam optimiser for the JEPA, and the running
+#            average used for typical surprise
+#   Part 11  five extra tables: real_next_observations, surprises,
+#            naive_surprises, view_changed, episode_ended
 #   Part 14d compute surprise for the move just made (after envs.step)
-#   Part 15b total_rewards = rewards + beta * surprises
+#            and store the real next obs for JEPA training
+#   Part 15b steady_surprises = surprises / typical surprise;
+#            total_rewards = rewards + beta * steady_surprises
 #   Part 16  GAE uses total_rewards instead of rewards
-#   Part 21  log surprise and the share of turning moves, and print
-#            "surprise:" and "turns:" lines
-# Everything else (network, PPO loss, update) is unchanged.
+#   Part 19b train the JEPA on this rollout's moves, then EMA update
+#   Part 21  log surprise, turn share, surprise of a turn, typical
+#            surprise and JEPA spread; print "surprise:" and "turns:" lines
+# Everything else (network, PPO loss, PPO update) is unchanged.
 # ============================================================================
 
 
@@ -71,7 +80,9 @@ class Args:
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     jepa_checkpoint: str = "checkpoints/jepa.pt"
-    beta: float = 0.2          # how much surprise counts next to the goal reward (0 = plain PPO)
+    beta: float = 0.02         # how much the steady surprise pay counts next to the goal reward (0 = plain PPO)
+    jepa_learning_rate: float = 3e-4   # how fast the JEPA keeps learning
+    jepa_minibatches: int = 4          # JEPA training steps per iteration (256 moves each)
 
 
 # ============================================================================
@@ -172,10 +183,11 @@ if __name__ == "__main__":
     # batch_size = transitions collected per iteration (num_envs * num_steps),
     # cut into minibatches in Part 18. num_iters = how many collect-then-learn
     # cycles fit in total_timesteps. Seeds make runs reproducible.
-    # [JEPA] Loads the trained JEPA from its checkpoint and calls eval().
-    # It is frozen because its weights are not in the optimiser (Part 10
-    # only gets agent.parameters()) and surprise() runs under
-    # torch.no_grad(), so no gradients are ever computed for it.
+    # [JEPA] Loads the Phase 1 JEPA from its checkpoint as a starting point
+    # and calls eval(). It is NOT frozen: it has its own optimiser (Part 10)
+    # and keeps training on the agent's moves in Part 19b. surprise() still
+    # runs under torch.no_grad(), so measuring surprise during the rollout
+    # never builds gradients; only jepa.loss() in Part 19b does.
     # ========================================================================
     args = Args()
     batch_size = args.num_envs * args.num_steps
@@ -195,10 +207,11 @@ if __name__ == "__main__":
     # PART 9 — TENSORBOARD LOGGER
     # Each run gets its own folder under runs/ so runs can be compared.
     # Parts 15, 20 and 21 write scalars here.
-    # [JEPA] The name starts with "curious_beta<beta>__" so these runs don't
-    # mix with plain ppo_minigrid.py runs or with runs using another beta.
+    # [JEPA] The name starts with "curious_online_beta<beta>__" so these runs
+    # don't mix with plain ppo_minigrid.py runs, frozen-JEPA runs, or runs
+    # using another beta.
     # ========================================================================
-    run_name = f"curious_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
+    run_name = f"curious_online_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
     writer = SummaryWriter(f"runs/{run_name}")
 
     # ========================================================================
@@ -220,14 +233,22 @@ if __name__ == "__main__":
     agent = Agent(num_actions).to(device)
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
 
+    # [JEPA] The JEPA gets its own optimiser, separate from PPO's. The target
+    # encoder is left out: it only moves through the EMA update.
+    jepa_optimizer = optim.Adam([p for p in jepa.parameters() if p.requires_grad], lr=args.jepa_learning_rate)
+
+    # [CURIOSITY] Running average of surprise squared. Its square root is the "typical surprise".
+    average_squared_surprise = None
+
     # ========================================================================
     # PART 11 — ROLLOUT STORAGE
     # Tables shaped (num_steps, num_envs): row = time step, column = env.
     # The first six are PPO's: filled in Part 14, used for advantages in
     # Part 16 and training in Parts 17-19.
-    # [JEPA] The last four are new curiosity tables, filled in Part 14d.
-    # surprises is also paid as reward (Part 15b); all four are logged in
-    # Part 21:
+    # [JEPA] The last five are new curiosity tables, filled in Part 14d.
+    # real_next_observations is the real next obs of each move, the answer
+    # key for JEPA training (Part 19b). surprises is also paid as reward
+    # (Part 15b). The last four are logged in Part 21:
     #   surprises       : JEPA surprise using the true next obs (final_obs fix)
     #   naive_surprises : same, but using the auto-reset obs (no fix)
     #   view_changed    : did the agent's 7x7 view change on this step?
@@ -240,6 +261,7 @@ if __name__ == "__main__":
     dones = torch.zeros((args.num_steps, args.num_envs))
     values = torch.zeros((args.num_steps, args.num_envs))
 
+    real_next_observations = torch.zeros((args.num_steps, args.num_envs)+observation_shape, dtype = torch.uint8)
     surprises = torch.zeros((args.num_steps, args.num_envs))
     naive_surprises = torch.zeros((args.num_steps, args.num_envs))
     view_changed = torch.zeros((args.num_steps, args.num_envs), dtype=torch.bool)
@@ -330,6 +352,7 @@ if __name__ == "__main__":
                 if done_array[env_index]:
                     real_next_array[env_index] = infos["final_obs"][env_index]
             real_next = torch.tensor(real_next_array)
+            real_next_observations[step] = real_next
 
             surprises[step] = jepa.surprise(observations[step], action, real_next)
             naive_surprises[step] = jepa.surprise(observations[step], action, next_observation)
@@ -359,9 +382,22 @@ if __name__ == "__main__":
 
         # ====================================================================
         # PART 15b — [CURIOSITY] SURPRISE BECOMES PAY
-        # total reward = goal reward + beta * surprise. PPO learns from this.
+        # The JEPA keeps learning, so raw surprise shrinks over training.
+        # To keep the pay on a steady scale, divide by the "typical
+        # surprise": the square root of a running average (0.95 old /
+        # 0.05 new) of surprise squared.
+        # total reward = goal reward + beta * (surprise / typical surprise).
+        # PPO learns from this.
         # ====================================================================
-        total_rewards = rewards + args.beta * surprises
+        squared_surprise_now = (surprises ** 2).mean().item()
+        if average_squared_surprise is None:
+            average_squared_surprise = squared_surprise_now
+        else:
+            average_squared_surprise = 0.95 * average_squared_surprise + 0.05 * squared_surprise_now
+        typical_surprise = np.sqrt(average_squared_surprise) + 1e-8
+
+        steady_surprises = surprises / typical_surprise
+        total_rewards = rewards + args.beta * steady_surprises
 
         # ====================================================================
         # PART 16 — ADVANTAGES WITH GAE
@@ -461,6 +497,25 @@ if __name__ == "__main__":
                 optimizer.step()
 
         # ====================================================================
+        # PART 19b — [JEPA] THE JEPA LEARNS FROM THE SAME MOVES
+        # Pick random groups of 256 moves from this rollout and take one
+        # training step on each. Then nudge the target encoder (EMA).
+        # ====================================================================
+        batch_real_next_observations = real_next_observations.reshape((-1,) + observation_shape)
+        jepa_indices = np.random.permutation(batch_size)
+        for k in range(args.jepa_minibatches):
+            chosen = jepa_indices[k * minibatch_size : (k + 1) * minibatch_size]
+            jepa_loss, jepa_stats = jepa.loss(
+                batch_observations[chosen],
+                batch_actions[chosen],
+                batch_real_next_observations[chosen],
+            )
+            jepa_optimizer.zero_grad()
+            jepa_loss.backward()
+            jepa_optimizer.step()
+            jepa.update_target()
+
+        # ====================================================================
         # PART 20 — PPO LOGGING
         # Success rate over the last 100 finished episodes (Part 15), plus the
         # last minibatch's losses and the mean clip fraction (Parts 18-19),
@@ -514,7 +569,12 @@ if __name__ == "__main__":
         # [CURIOSITY] what is the agent doing with its moves?
         turn_share = (actions <= 1).float().mean().item()      # actions 0 and 1 are the two turns
         writer.add_scalar("curiosity/turn_share", turn_share, global_step)
-        print(f"         turns: {turn_share:.0%} of moves")
+        turn_surprise = surprises[actions <= 1].mean().item()  # raw surprise of a turn: is spinning getting boring?
+        writer.add_scalar("curiosity/turn_surprise", turn_surprise, global_step)
+        writer.add_scalar("curiosity/typical_surprise", typical_surprise, global_step)
+        writer.add_scalar("jepa/spread", jepa_stats["mean_std"], global_step)
+        print(f"         turns: {turn_share:.0%} of moves | surprise of a turn {turn_surprise:.3f} | "
+              f"typical surprise {typical_surprise:.3f} | JEPA spread {jepa_stats['mean_std']:.2f}")
 
     envs.close()
     writer.close()
