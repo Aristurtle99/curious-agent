@@ -1,22 +1,26 @@
 # ============================================================================
-# ppo_curious.py — Phase 2.1: PPO + JEPA SURPRISE (WATCH ONLY)
+# ppo_curious.py — PPO + JEPA SURPRISE AS A CURIOSITY REWARD
 #
 # This is ppo_minigrid.py (plain PPO) with the frozen Phase 1 JEPA bolted on.
-# The JEPA only MEASURES how surprised it is by each move and logs it. It is
-# NOT added to the reward yet, so the agent learns exactly as in
-# ppo_minigrid.py; only the logging is new.
+# The JEPA measures how surprised it is by each move, and that surprise is
+# now PAID to the agent: total reward = goal reward + beta * surprise
+# (Part 15b). PPO learns from the total. With beta = 0 this is plain PPO.
+# Success rate (Part 15) still counts only the real goal reward.
 #
 # Every place the JEPA is inserted is tagged [JEPA] below:
 #   Part 1   import JEPA
-#   Part 2   jepa_checkpoint path
+#   Part 2   jepa_checkpoint path, beta (weight of the surprise reward)
 #   Part 8   load the trained JEPA (frozen: not in the optimiser,
 #            surprise() runs under torch.no_grad())
-#   Part 9   run name starts with "curious_watch__" to tell runs apart
+#   Part 9   run name starts with "curious_beta<beta>__" to tell runs apart
 #   Part 11  four extra tables: surprises, naive_surprises,
 #            view_changed, episode_ended
 #   Part 14d compute surprise for the move just made (after envs.step)
-#   Part 21  log surprise to TensorBoard and print a "surprise:" line
-# Everything else (network, GAE, PPO loss, update) is unchanged.
+#   Part 15b total_rewards = rewards + beta * surprises
+#   Part 16  GAE uses total_rewards instead of rewards
+#   Part 21  log surprise and the share of turning moves, and print
+#            "surprise:" and "turns:" lines
+# Everything else (network, PPO loss, update) is unchanged.
 # ============================================================================
 
 
@@ -67,6 +71,7 @@ class Args:
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     jepa_checkpoint: str = "checkpoints/jepa.pt"
+    beta: float = 0.2          # how much surprise counts next to the goal reward (0 = plain PPO)
 
 
 # ============================================================================
@@ -190,10 +195,10 @@ if __name__ == "__main__":
     # PART 9 — TENSORBOARD LOGGER
     # Each run gets its own folder under runs/ so runs can be compared.
     # Parts 15, 20 and 21 write scalars here.
-    # [JEPA] The name starts with "curious_watch__" so these runs don't mix
-    # with plain ppo_minigrid.py runs in TensorBoard.
+    # [JEPA] The name starts with "curious_beta<beta>__" so these runs don't
+    # mix with plain ppo_minigrid.py runs or with runs using another beta.
     # ========================================================================
-    run_name = f"curious_watch__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
+    run_name = f"curious_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
     writer = SummaryWriter(f"runs/{run_name}")
 
     # ========================================================================
@@ -220,8 +225,9 @@ if __name__ == "__main__":
     # Tables shaped (num_steps, num_envs): row = time step, column = env.
     # The first six are PPO's: filled in Part 14, used for advantages in
     # Part 16 and training in Parts 17-19.
-    # [JEPA] The last four are new: curiosity "watch" tables, filled in
-    # Part 14d and only logged in Part 21:
+    # [JEPA] The last four are new curiosity tables, filled in Part 14d.
+    # surprises is also paid as reward (Part 15b); all four are logged in
+    # Part 21:
     #   surprises       : JEPA surprise using the true next obs (final_obs fix)
     #   naive_surprises : same, but using the auto-reset obs (no fix)
     #   view_changed    : did the agent's 7x7 view change on this step?
@@ -313,7 +319,8 @@ if __name__ == "__main__":
             #                     show how wrong surprise is at episode ends
             #   view_changed    : did the 7x7 view change on this move?
             #   episode_ended   : did the episode end on this move?
-            # Only logged in Part 21; the reward is untouched.
+            # surprises is added to the reward in Part 15b; all four are
+            # logged in Part 21.
             # ================================================================
             # CURIOSITY: how surprised is the JEPA by the move we just made?
             # If an episode just ended, next_observation is already the NEXT maze,
@@ -351,6 +358,12 @@ if __name__ == "__main__":
                     running_lengths[env_index] = 0
 
         # ====================================================================
+        # PART 15b — [CURIOSITY] SURPRISE BECOMES PAY
+        # total reward = goal reward + beta * surprise. PPO learns from this.
+        # ====================================================================
+        total_rewards = rewards + args.beta * surprises
+
+        # ====================================================================
         # PART 16 — ADVANTAGES WITH GAE
         # Walk backwards through time. delta = TD error (reward + discounted
         # next value - current value). advantage = delta + discounted future
@@ -369,7 +382,7 @@ if __name__ == "__main__":
                 else:
                     next_non_terminal = 1.0 - dones[t + 1]
                     value_of_next_state = values[t + 1]
-                delta = rewards[t] + args.gamma * value_of_next_state * next_non_terminal - values[t]
+                delta = total_rewards[t] + args.gamma * value_of_next_state * next_non_terminal - values[t]
                 last_advantage = delta + args.gamma * args.gae_lambda * next_non_terminal * last_advantage
                 advantages[t] = last_advantage
             returns = advantages + values
@@ -476,10 +489,13 @@ if __name__ == "__main__":
 
         # ====================================================================
         # PART 21 — [JEPA] CURIOSITY LOGGING (NEW)
-        # Not in ppo_minigrid.py. Mean JEPA surprise on steps where the view changed vs stayed the
+        # Not in ppo_minigrid.py. Surprise is now paid as reward (Part 15b),
+        # so this shows what the agent is being paid for.
+        # Mean JEPA surprise on steps where the view changed vs stayed the
         # same (a sanity check: changed views should be more surprising).
         # If any episode ended this rollout, also compares surprise at
         # episode ends with the final_obs fix (real) vs without it (naive).
+        # Then logs what share of moves were turns.
         # Then back to Part 13. After the loop, close the envs and logger.
         # ====================================================================
         surprise_changed = surprises[view_changed].mean().item()
@@ -494,6 +510,11 @@ if __name__ == "__main__":
             writer.add_scalar("curiosity/episode_end_naive", end_naive, global_step)
             line += f" | episode ends: real {end_real:.3f}, without fix {end_naive:.3f}"
         print(line)
+
+        # [CURIOSITY] what is the agent doing with its moves?
+        turn_share = (actions <= 1).float().mean().item()      # actions 0 and 1 are the two turns
+        writer.add_scalar("curiosity/turn_share", turn_share, global_step)
+        print(f"         turns: {turn_share:.0%} of moves")
 
     envs.close()
     writer.close()
