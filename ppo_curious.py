@@ -53,6 +53,7 @@ import torch.optim as optim
 from torch.distributions.categorical import Categorical
 from torch.utils.tensorboard import SummaryWriter
 from models.jepa import JEPA
+from memory import MemoryWrapper
 
 
 # ============================================================================
@@ -65,7 +66,7 @@ from models.jepa import JEPA
 class Args:
     env_id: str  = "MiniGrid-MultiRoom-N4-S5-v1"
     seed: int = 1
-    total_timesteps : int = 300_000
+    total_timesteps : int = 600_000
     num_envs: int = 16
     num_steps : int = 128
     learning_rate: float = 2.5e-4
@@ -95,6 +96,7 @@ def make_env(env_id, seed_offset):
     def build_one_env():
         env =gym.make(env_id)
         env = ImgObsWrapper(env)
+        env = MemoryWrapper(env)
         return env
     return build_one_env
 
@@ -211,7 +213,7 @@ if __name__ == "__main__":
     # don't mix with plain ppo_minigrid.py runs, frozen-JEPA runs, or runs
     # using another beta.
     # ========================================================================
-    run_name = f"curious_online_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
+    run_name = f"curious_memory_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
     writer = SummaryWriter(f"runs/{run_name}")
 
     # ========================================================================
@@ -266,7 +268,7 @@ if __name__ == "__main__":
     naive_surprises = torch.zeros((args.num_steps, args.num_envs))
     view_changed = torch.zeros((args.num_steps, args.num_envs), dtype=torch.bool)
     episode_ended = torch.zeros((args.num_steps, args.num_envs), dtype=torch.bool)
-
+    new_looks = torch.zeros((args.num_steps, args.num_envs))
     # ========================================================================
     # PART 12 — FIRST RESET + EPISODE BOOKKEEPING
     # next_observation / next_done carry over from step to step and from one
@@ -358,6 +360,11 @@ if __name__ == "__main__":
             naive_surprises[step] = jepa.surprise(observations[step], action, next_observation)
             view_changed[step] = (observations[step] != real_next).flatten(1).any(dim=1)
             episode_ended[step] = torch.tensor(done_array)
+            for env_index in range(args.num_envs):
+                if done_array[env_index]:
+                    new_looks[step, env_index] = float(infos["final_info"]["new_look"][env_index])
+                else:
+                    new_looks[step, env_index] = float(infos["new_look"][env_index])            
 
             # ================================================================
             # PART 15 — EPISODE BOOKKEEPING
@@ -389,16 +396,17 @@ if __name__ == "__main__":
         # total reward = goal reward + beta * (surprise / typical surprise).
         # PPO learns from this.
         # ====================================================================
-        squared_surprise_now = (surprises ** 2).mean().item()
+        bonuses = surprises * new_looks
+
+        squared_bonus_now = (bonuses ** 2).mean().item()
         if average_squared_surprise is None:
-            average_squared_surprise = squared_surprise_now
+            average_squared_surprise = squared_bonus_now
         else:
-            average_squared_surprise = 0.95 * average_squared_surprise + 0.05 * squared_surprise_now
+            average_squared_surprise = 0.95 * average_squared_surprise + 0.05 * squared_bonus_now
         typical_surprise = np.sqrt(average_squared_surprise) + 1e-8
 
-        steady_surprises = surprises / typical_surprise
+        steady_surprises = bonuses / typical_surprise
         total_rewards = rewards + args.beta * steady_surprises
-
         # ====================================================================
         # PART 16 — ADVANTAGES WITH GAE
         # Walk backwards through time. delta = TD error (reward + discounted
@@ -575,6 +583,9 @@ if __name__ == "__main__":
         writer.add_scalar("jepa/spread", jepa_stats["mean_std"], global_step)
         print(f"         turns: {turn_share:.0%} of moves | surprise of a turn {turn_surprise:.3f} | "
               f"typical surprise {typical_surprise:.3f} | JEPA spread {jepa_stats['mean_std']:.2f}")
+        new_look_share = new_looks.mean().item()
+        writer.add_scalar("curiosity/new_look_share", new_look_share, global_step)
+        print(f"         moves that showed something new: {new_look_share:.0%}")
 
     envs.close()
     writer.close()
