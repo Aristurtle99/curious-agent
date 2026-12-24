@@ -86,7 +86,7 @@ class Args:
     beta: float = 0.02         # how much the steady surprise pay counts next to the goal reward (0 = plain PPO)
     jepa_learning_rate: float = 3e-4   # how fast the JEPA keeps learning
     jepa_minibatches: int = 4          # JEPA training steps per iteration (256 moves each)
-    use_jepa_pay: bool = False
+    use_jepa_pay: bool = True
     tv_on: bool = True
 
 
