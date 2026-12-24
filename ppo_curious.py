@@ -84,6 +84,7 @@ class Args:
     beta: float = 0.02         # how much the steady surprise pay counts next to the goal reward (0 = plain PPO)
     jepa_learning_rate: float = 3e-4   # how fast the JEPA keeps learning
     jepa_minibatches: int = 4          # JEPA training steps per iteration (256 moves each)
+    use_jepa_pay: bool = False
 
 
 # ============================================================================
@@ -213,7 +214,7 @@ if __name__ == "__main__":
     # don't mix with plain ppo_minigrid.py runs, frozen-JEPA runs, or runs
     # using another beta.
     # ========================================================================
-    run_name = f"curious_memory_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
+    run_name = f"curious_memory_jepa{args.use_jepa_pay}_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
     writer = SummaryWriter(f"runs/{run_name}")
 
     # ========================================================================
@@ -396,7 +397,10 @@ if __name__ == "__main__":
         # total reward = goal reward + beta * (surprise / typical surprise).
         # PPO learns from this.
         # ====================================================================
-        bonuses = surprises * new_looks
+        if args.use_jepa_pay:
+            bonuses = surprises*new_looks
+        else:
+            bonuses = new_looks
 
         squared_bonus_now = (bonuses ** 2).mean().item()
         if average_squared_surprise is None:
