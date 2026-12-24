@@ -39,6 +39,7 @@
 # agent's network, numpy does bookkeeping, SummaryWriter logs to TensorBoard.
 # [JEPA] New import: JEPA, our Phase 1 world model, used to measure surprise.
 # ============================================================================
+import os
 import random
 import time
 from dataclasses import dataclass
@@ -54,6 +55,7 @@ from torch.distributions.categorical import Categorical
 from torch.utils.tensorboard import SummaryWriter
 from models.jepa import JEPA
 from memory import MemoryWrapper
+from noisy_tv import NoisyTVWrapper
 
 
 # ============================================================================
@@ -85,6 +87,7 @@ class Args:
     jepa_learning_rate: float = 3e-4   # how fast the JEPA keeps learning
     jepa_minibatches: int = 4          # JEPA training steps per iteration (256 moves each)
     use_jepa_pay: bool = False
+    tv_on: bool = True
 
 
 # ============================================================================
@@ -93,9 +96,11 @@ class Args:
 # wants a list of builders rather than ready-made envs. ImgObsWrapper drops
 # the text mission, so an observation is just the 7x7x3 grid image.
 # ============================================================================
-def make_env(env_id, seed_offset):
+def make_env(env_id, seed_offset, tv_on):
     def build_one_env():
-        env =gym.make(env_id)
+        env = gym.make(env_id)
+        if tv_on:
+            env = NoisyTVWrapper(env)
         env = ImgObsWrapper(env)
         env = MemoryWrapper(env)
         return env
@@ -214,8 +219,10 @@ if __name__ == "__main__":
     # don't mix with plain ppo_minigrid.py runs, frozen-JEPA runs, or runs
     # using another beta.
     # ========================================================================
-    run_name = f"curious_memory_jepa{args.use_jepa_pay}_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
+    run_name = f"curious_memory_jepa{args.use_jepa_pay}_tv{args.tv_on}_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
     writer = SummaryWriter(f"runs/{run_name}")
+    watch_folder = f"checkpoints/watch/{run_name}"
+    os.makedirs(watch_folder, exist_ok=True)
 
     # ========================================================================
     # PART 10 — VECTORISED ENVS, AGENT, OPTIMISER
@@ -227,7 +234,7 @@ if __name__ == "__main__":
     # ========================================================================
     environment_builders = []
     for env_index in range(args.num_envs):
-        environment_builders.append(make_env(args.env_id, env_index))
+        environment_builders.append(make_env(args.env_id, env_index, args.tv_on))
     envs = gym.vector.SyncVectorEnv(environment_builders,autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
 
     num_actions = envs.single_action_space.n
@@ -590,6 +597,26 @@ if __name__ == "__main__":
         new_look_share = new_looks.mean().item()
         writer.add_scalar("curiosity/new_look_share", new_look_share, global_step)
         print(f"         moves that showed something new: {new_look_share:.0%}")
+
+        objects_in_view = observations[:, :, :, :, 0]
+        tv_in_view = ((objects_in_view >= 5) & (objects_in_view <= 7)).flatten(2).any(dim=2)
+        tv_share = tv_in_view.float().mean().item()
+        writer.add_scalar("curiosity/tv_share", tv_share, global_step)
+        print(f"         TV in view: {tv_share:.0%} of moves")
+
+        # [WATCH] save a copy of the agent after every iteration, for watch_agent.py
+        # Written under a temporary name first, so the viewer never opens a half-written file.
+        snapshot = {
+            "agent": agent.state_dict(),
+            "iteration": iteration,
+            "num_iters": num_iters,
+            "steps": global_step,
+            "success_rate": float(success_rate),
+            "env_id": args.env_id,
+            "tv_on": args.tv_on,
+        }
+        torch.save(snapshot, f"{watch_folder}/unfinished.tmp")
+        os.replace(f"{watch_folder}/unfinished.tmp", f"{watch_folder}/iter_{iteration:04d}.pt")
 
     envs.close()
     writer.close()
