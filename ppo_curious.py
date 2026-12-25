@@ -7,8 +7,9 @@
 # where steady surprise = surprise / typical surprise (Part 15b). PPO learns
 # from the total. With beta = 0 this is plain PPO.
 # The JEPA is no longer frozen: it keeps training on the agent's own moves
-# every iteration (Part 19b), so moves it has seen a lot (like spinning)
-# should get less surprising and pay less over time.
+# every iteration (Part 19b). That did NOT make spinning boring: with no
+# memory of its own, the JEPA finds every turn a fresh guess. The episodic
+# memory (memory.py) fixes that: a move is only paid if it shows a new look.
 # Success rate (Part 15) still counts only the real goal reward.
 #
 # Every place the JEPA is inserted is tagged [JEPA] below:
@@ -410,11 +411,12 @@ if __name__ == "__main__":
 
         # ====================================================================
         # PART 15b — [CURIOSITY] SURPRISE BECOMES PAY
-        # The JEPA keeps learning, so raw surprise shrinks over training.
-        # To keep the pay on a steady scale, divide by the "typical
-        # surprise": the square root of a running average (0.95 old /
-        # 0.05 new) of surprise squared.
-        # total reward = goal reward + beta * (surprise / typical surprise).
+        # Only moves that show a new look are paid (new_looks, from memory.py).
+        # With use_jepa_pay on, the bonus is the JEPA's surprise; off, it is 1.
+        # Its size drifts during training. To keep the pay on a steady
+        # scale, divide by the "typical surprise": the square root of a
+        # running average (0.95 old / 0.05 new) of the bonus squared.
+        # total reward = goal reward + beta * (bonus / typical surprise).
         # PPO learns from this.
         # ====================================================================
         if args.use_jepa_pay:
