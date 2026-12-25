@@ -3,9 +3,9 @@
 #
 # This is ppo_minigrid.py (plain PPO) with the Phase 1 JEPA bolted on.
 # The JEPA measures how surprised it is by each move, and that surprise is
-# PAID to the agent: total reward = goal reward + beta * steady surprise,
-# where steady surprise = surprise / typical surprise (Part 15b). PPO learns
-# from the total. With beta = 0 this is plain PPO.
+# PAID to the agent, but only on moves that show something new (memory.py):
+# total reward = goal reward + beta * bonus / typical bonus (Part 15b). PPO
+# learns from the total. With beta = 0 this is plain PPO.
 # The JEPA is no longer frozen: it keeps training on the agent's own moves
 # every iteration (Part 19b). That did NOT make spinning boring: with no
 # memory of its own, the JEPA finds every turn a fresh guess. The episodic
@@ -17,15 +17,15 @@
 #   Part 2   jepa_checkpoint path, beta (weight of the surprise reward),
 #            jepa_learning_rate, jepa_minibatches
 #   Part 8   load the Phase 1 JEPA as the starting point
-#   Part 9   run name starts with "curious_online_beta<beta>__"
+#   Part 9   run name records the JEPA pay, the TV and beta
 #   Part 10  a separate Adam optimiser for the JEPA, and the running
 #            average used for typical surprise
 #   Part 11  five extra tables: real_next_observations, surprises,
 #            naive_surprises, view_changed, episode_ended
 #   Part 14d compute surprise for the move just made (after envs.step)
 #            and store the real next obs for JEPA training
-#   Part 15b steady_surprises = surprises / typical surprise;
-#            total_rewards = rewards + beta * steady_surprises
+#   Part 15b bonuses = surprises on moves with a new look, 0 on the rest;
+#            total_rewards = rewards + beta * bonuses / typical surprise
 #   Part 16  GAE uses total_rewards instead of rewards
 #   Part 19b train the JEPA on this rollout's moves, then EMA update
 #   Part 21  log surprise, turn share, surprise of a turn, typical
@@ -229,9 +229,8 @@ if __name__ == "__main__":
     # PART 9 — TENSORBOARD LOGGER
     # Each run gets its own folder under runs/ so runs can be compared.
     # Parts 15, 20 and 21 write scalars here.
-    # [JEPA] The name starts with "curious_online_beta<beta>__" so these runs
-    # don't mix with plain ppo_minigrid.py runs, frozen-JEPA runs, or runs
-    # using another beta.
+    # The name records whether the JEPA pays, whether the TV is on, and beta,
+    # so different setups don't get mixed up.
     # ========================================================================
     run_name = f"curious_memory_jepa{args.use_jepa_pay}_tv{args.tv_on}_beta{args.beta}__{args.env_id}__clip{args.use_clipping}__seed{args.seed}__{int(time.time())}"
     writer = SummaryWriter(f"runs/{run_name}")
@@ -261,7 +260,7 @@ if __name__ == "__main__":
     # encoder is left out: it only moves through the EMA update.
     jepa_optimizer = optim.Adam([p for p in jepa.parameters() if p.requires_grad], lr=args.jepa_learning_rate)
 
-    # [CURIOSITY] Running average of surprise squared. Its square root is the "typical surprise".
+    # [CURIOSITY] Running average of the bonus squared (Part 15b). Its square root is the "typical surprise".
     average_squared_surprise = None
 
     # ========================================================================
@@ -365,8 +364,8 @@ if __name__ == "__main__":
             #                     show how wrong surprise is at episode ends
             #   view_changed    : did the 7x7 view change on this move?
             #   episode_ended   : did the episode end on this move?
-            # surprises is added to the reward in Part 15b; all four are
-            # logged in Part 21.
+            # surprises is paid in Part 15b, but only on moves with a new
+            # look (new_looks, below). All four are logged in Part 21.
             # ================================================================
             # CURIOSITY: how surprised is the JEPA by the move we just made?
             # If an episode just ended, next_observation is already the NEXT maze,

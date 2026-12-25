@@ -14,7 +14,7 @@ A reinforcement learning agent that never finds a reward never learns anything. 
 - Adding a memory of what it has already seen fixes that. The two agents that use it reach the goal in 98% and 92% of mazes on average.
 - Adding two or three flickering wall cells takes it back to **0%**, on every seed, with or without the world model.
 
-> The experiments are done. A blog post about it is on the way.
+> The experiments are done. I wrote about how it went in a [blog post](https://aristurtle99.github.io/writing/curious-agent.html).
 
 ## The question
 
@@ -52,21 +52,21 @@ Success means reaching the goal, over the last 100 episodes of training. More de
 | Maze | Random agent | PPO, 300k steps |
 | --- | --- | --- |
 | DoorKey 5×5 | 7% | **100%** |
-| MultiRoom, 4 rooms | not run | **0%** |
+| MultiRoom, 4 rooms | 0% | **0%** |
 | MultiRoom, 6 rooms | 0% | **0%** |
 
 *One seed.*
 
 ### 2. The world model learned what moves do
 
-- On moves it had never seen, its error is about **16× lower** than guessing "nothing changes" (0.057 vs 0.908).
-- A linear probe on its *predicted* next state can tell what will be in front of the agent after the move **98.5%** of the time. With an untrained model it's 70%.
+- On moves held out from training, its error is about **16× lower** than guessing "nothing changes" (0.057 vs 0.908). That flatters it, because random play repeats itself: 97% of those moves also happen in the training data. On moves it had really never seen, it's about **6× lower**.
+- A linear probe on its *predicted* next state can tell what will be in front of the agent after the move **98.5%** of the time, and 97% on the never-seen moves. With an untrained model it's 70%.
 
 ### 3. Paying for surprise alone made the agent spin
 
 ![Paid for surprise, the agent learned to spin in circles](images/spinner.png)
 
-**96% of its moves were turns**, and it never reached the goal. The JEPA has no memory, so every turn is a fresh guess. Letting it keep learning from the agent's own moves didn't help: the agent still spent 91% of its moves turning, and turns got *more* surprising, not less. *(One seed each.)*
+**96% of its moves were turns**, and it never reached the goal. The JEPA has no memory, so every turn is a fresh guess. Letting it keep learning from the agent's own moves didn't help: the agent still spent 91% of its moves turning, and turns got *more* surprising, not less. *(One seed each, 300k steps. At 600k steps, the length of the runs below, the second agent and plain PPO are still at 0%.)*
 
 ### 4. A memory fixes it, and a TV breaks it
 
@@ -77,7 +77,7 @@ Success means reaching the goal, over the last 100 episodes of training. More de
 | Memory only | on | 0% | 0% | 0% | **0%** |
 | JEPA + memory | on | 0% | 0% | 0% | **0%** |
 
-Without the TV, the memory is enough to solve the maze. The gap between the two agents comes mostly from one run, so three seeds can't say whether the JEPA helps or hurts.
+Without the TV, the memory is enough to solve the maze, and the JEPA doesn't add anything. The last 100 episodes are a small sample, so here is every episode from the last 41k steps instead: memory only is ahead on all three seeds (96 vs 82%, 98 vs 95%, 99 vs 97%), and over the whole run too. Three seeds are too few to say how much the JEPA costs, but it isn't helping.
 
 ### 5. Same score, different failure
 
@@ -90,9 +90,20 @@ Without the TV, the memory is enough to solve the maze. The gap between the two 
 
 The memory-only agent keeps the TV in view and collects its bonus. The JEPA agent goes back to **spinning next to it**.
 
-The JEPA itself mostly ignores the static: it was about 4× less surprised by the TV than by walking to the goal. But the flicker keeps telling the memory "this is new", and that switches the pay for spinning back on. While spinning, the memory called 61% of moves new with the TV on, and 3% with it off. *(Side measurements on a seed 1 rerun, done by Claude.)*
+The JEPA itself mostly ignores the static. On all three seeds it was 4 to 5× less surprised by the TV than by walking to the goal, and no more surprised than when nothing changes at all. But the flicker keeps telling the memory "this is new", and that switches the pay for spinning back on. While spinning, the memory called 61% of moves new with the TV on, and 3% with it off.
 
-So a world model that ignores the noise didn't protect the agent, because the noise got in through the memory instead.
+To see where the static gets in, the TV can be hidden from one part of the agent at a time. This is JEPA + memory with the TV on:
+
+| Who can see the TV | Seed 1 | Seed 100 | Seed 200 |
+| --- | --- | --- | --- |
+| Everything (the normal run) | 0% | 0% | 0% |
+| Only the JEPA | **72%** | **89%** | **96%** |
+| The JEPA and the memory | 0% | 0% | 0% |
+| The JEPA and the agent's own eyes | 3% | 0% | 0% |
+
+So the JEPA can live with the static, and the memory can't: once the memory sees the TV, that alone is enough to break the agent. But protecting only the memory doesn't fix it, because the static is also in the view the agent picks its moves from. Ignoring the noise in the world model isn't enough if the rest of the agent still sees it.
+
+*(The measurements and the hide-the-TV runs in this section were done by Claude, on the same code.)*
 
 ## What this doesn't show
 
@@ -139,7 +150,7 @@ Needs Gymnasium 1.1 or newer. The other settings are in the `Args` class at the 
 ## Things I learned the hard way
 
 - **Look at how an agent fails, not just its score.** Two agents at 0% were doing completely different things.
-- **One seed can fool you.** On seed 1 the memory beat the JEPA by 15 points. On the next two seeds the gap was 2 points the other way, then 4.
+- **One seed can fool you, and so can 100 episodes.** On seed 1 the memory beat the JEPA by 15 points. On seed 100 the JEPA looked 2 points better, but over the last 1,400 episodes it was 3 points worse.
 - **Test the dumb version first.** My first probe scored 99.8%. An untrained network scored 99.7%.
 - **Nearby seeds aren't independent.** 16 mazes run in parallel, seeded `seed`, `seed + 1`, and so on, so seeds 1, 2 and 3 share about 90% of their mazes. That's why the seeds here are 1, 100 and 200.
 - **Read deprecation warnings.** `MultiRoom-N4-S5-v0` quietly builds 6 rooms, not 4. The `v1` version fixes it.
