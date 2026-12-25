@@ -39,6 +39,7 @@
 # agent's network, numpy does bookkeeping, SummaryWriter logs to TensorBoard.
 # [JEPA] New import: JEPA, our Phase 1 world model, used to measure surprise.
 # ============================================================================
+import argparse
 import os
 import random
 import time
@@ -198,6 +199,18 @@ if __name__ == "__main__":
     # never builds gradients; only jepa.loss() in Part 19b does.
     # ========================================================================
     args = Args()
+
+    # Let the terminal override three settings, for example:
+    #   python ppo_curious.py --seed 100 --jepa off --tv on
+    # Anything left out keeps its value from Args.
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seed", type=int, default=args.seed)
+    parser.add_argument("--jepa", choices=["on", "off"], default="on" if args.use_jepa_pay else "off")
+    parser.add_argument("--tv", choices=["on", "off"], default="on" if args.tv_on else "off")
+    typed = parser.parse_args()
+    args.seed = typed.seed
+    args.use_jepa_pay = (typed.jepa == "on")
+    args.tv_on = (typed.tv == "on")
     batch_size = args.num_envs * args.num_steps
     minibatch_size = batch_size//args.num_minibatches
     num_iters = args.total_timesteps//batch_size
